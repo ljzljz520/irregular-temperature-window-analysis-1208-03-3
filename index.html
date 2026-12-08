@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>温度曲线交互台</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #010409; color: #c9d1d9;
+         font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; }
+  header { padding: 10px 16px; border-bottom: 1px solid #21262d; display: flex;
+           flex-wrap: wrap; align-items: center; gap: 10px; }
+  h1 { font-size: 16px; margin: 0; }
+  h1 small { color: #8b949e; font-weight: normal; margin-left: 8px; }
+  h2 { font-size: 13px; color: #8b949e; margin: 12px 0 6px; }
+  button { background: #21262d; color: #c9d1d9; border: 1px solid #30363d;
+           border-radius: 6px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
+  button:hover { background: #30363d; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { color: #7ee787; font-family: ui-monospace, monospace; font-size: 12px; }
+  main { display: flex; gap: 12px; padding: 12px 16px; }
+  #chartWrap { flex: 1; min-width: 0; }
+  #cv { display: block; border: 1px solid #21262d; border-radius: 6px; cursor: crosshair; }
+  aside { width: 320px; flex: none; }
+  #stats, #legend { background: #0d1117; border: 1px solid #21262d; border-radius: 6px;
+                    padding: 8px 10px; font-family: ui-monospace, monospace; font-size: 12px; }
+  #legend div { padding: 1px 0; }
+  .r { display: flex; justify-content: space-between; padding: 1px 0; }
+  .r b { color: #79c0ff; font-weight: 600; }
+  .sub { color: #8b949e; border-top: 1px solid #21262d; margin-top: 6px; padding-top: 4px; }
+  .dim { color: #6e7681; }
+  #logWrap { padding: 0 16px 12px; }
+  #log { background: #0d1117; border: 1px solid #21262d; border-radius: 6px;
+         padding: 8px 10px; font-size: 12px; max-height: 220px; overflow: auto;
+         margin: 0; white-space: pre-wrap; }
+  #log .ok { color: #7ee787; }
+  #log .bad { color: #ff7b72; }
+  footer { padding: 8px 16px 16px; color: #6e7681; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>温度曲线交互台<small>按实际采集时间量测 · 1200 万条不等距样本 · 六段等温平台</small></h1>
+  <button id="btnReset">复位视图</button>
+  <button id="btnInsert">等温点插入测试</button>
+  <button id="btnAcc">六平台精度校验</button>
+  <button id="btnBench">运行基准（10 万次选区）</button>
+  <span id="status">初始化…</span>
+</header>
+<main>
+  <div id="chartWrap"><canvas id="cv"></canvas></div>
+  <aside>
+    <h2>选区统计（均值按时间加权）</h2>
+    <div id="stats">—</div>
+    <h2>等温平台（温度 · 时长 · 区间）</h2>
+    <div id="legend"></div>
+  </aside>
+</main>
+<section id="logWrap">
+  <h2>测试与基准</h2>
+  <pre id="log"></pre>
+</section>
+<footer>
+  均值 = 区间梯形积分 ÷ 覆盖时长（缺测时段不计入），与采样点密度无关；区间查询 O(log n)。
+  连续拖选时仅实时显示当前框结果。多线程基准需跨域隔离，请用 <code>python3 serve.py</code> 启动后访问 http://localhost:8000/。
+</footer>
+<script src="query.js"></script>
+<script src="main.js"></script>
+</body>
+</html>
