@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>温度曲线交互台</title>
+<link rel="icon" href="data:,">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -36,16 +37,48 @@
          margin: 0; white-space: pre-wrap; }
   #log .ok { color: #7ee787; }
   #log .bad { color: #ff7b72; }
+  #negSummary { margin-top: 8px; }
+  #negSummary .r b { color: #d2a8ff; }
+  #sheetMask { position: fixed; inset: 0; background: rgba(1,4,9,.72);
+               display: flex; align-items: flex-start; justify-content: center;
+               padding: 28px 16px; z-index: 10; }
+  #sheetMask[hidden] { display: none; }
+  #sheet { background: #0d1117; border: 1px solid #30363d; border-radius: 10px;
+           width: min(900px, 100%); max-height: calc(100vh - 56px); overflow: auto;
+           box-shadow: 0 20px 60px rgba(0,0,0,.6); }
+  .sheetHead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px;
+               padding: 12px 16px; border-bottom: 1px solid #21262d; position: sticky;
+               top: 0; background: #0d1117; }
+  .sheetHead h2 { margin: 0; font-size: 15px; color: #c9d1d9; }
+  .sheetHead .sel { color: #79c0ff; font-family: ui-monospace, monospace; font-size: 12px; }
+  .sheetHead button { margin-left: auto; }
+  #sheetBody { padding: 12px 16px 18px; font-size: 12px; }
+  #sheetBody .meta { color: #8b949e; font-family: ui-monospace, monospace; margin-bottom: 10px; }
+  .camBlock { border-top: 1px solid #21262d; padding-top: 10px; margin-top: 10px; }
+  .camTitle { color: #d2a8ff; font-family: ui-monospace, monospace; margin-bottom: 6px; }
+  .negGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; }
+  .negCard { display: grid; grid-template-columns: 74px 1fr 1fr 72px; gap: 6px;
+             align-items: center; padding: 4px 7px; border: 1px solid #21262d;
+             border-radius: 6px; font-family: ui-monospace, monospace; font-size: 11px; }
+  .negCard .fn { color: #d2a8ff; }
+  .negCard .k { color: #6e7681; font-size: 10px; display: block; }
+  .negCard .v { color: #c9d1d9; }
+  .negCard .ov { color: #7ee787; text-align: right; }
+  .kept { color: #8b949e; font-family: ui-monospace, monospace; padding: 5px 8px;
+          border: 1px dashed #30363d; border-radius: 6px; margin: 4px 0; }
+  .kept .fn { color: #8b949e; }
   footer { padding: 8px 16px 16px; color: #6e7681; font-size: 12px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>温度曲线交互台<small>按实际采集时间量测 · 1200 万条不等距样本 · 六段等温平台</small></h1>
+  <h1>温度曲线交互台<small>按实际采集时间量测 · 1200 万条不等距样本 · 六段等温平台 · 双相机底片调取</small></h1>
   <button id="btnReset">复位视图</button>
   <button id="btnInsert">等温点插入测试</button>
   <button id="btnAcc">六平台精度校验</button>
-  <button id="btnBench">运行基准（10 万次选区）</button>
+  <button id="btnNegCheck">底片交付自检</button>
+  <button id="btnNegBench">底片检索基准（30 次/秒 · 2 线程）</button>
+  <button id="btnBench">温度基准（10 万次选区）</button>
   <span id="status">初始化…</span>
 </header>
 <main>
@@ -53,18 +86,33 @@
   <aside>
     <h2>选区统计（均值按时间加权）</h2>
     <div id="stats">—</div>
+    <h2>底片调取（两台相机）</h2>
+    <div id="negSummary"><span class="dim">框选温升时段后自动检索；点结果可回看原曝光开闭时刻。</span></div>
     <h2>等温平台（温度 · 时长 · 区间）</h2>
     <div id="legend"></div>
   </aside>
 </main>
+<div id="sheetMask" hidden>
+  <div id="sheet">
+    <div class="sheetHead">
+      <h2>底片领取单</h2>
+      <span class="sel" id="sheetSel"></span>
+      <button id="btnSheetClose">关闭</button>
+    </div>
+    <div id="sheetBody"></div>
+  </div>
+</div>
 <section id="logWrap">
   <h2>测试与基准</h2>
   <pre id="log"></pre>
 </section>
 <footer>
   均值 = 区间梯形积分 ÷ 覆盖时长（缺测时段不计入），与采样点密度无关；区间查询 O(log n)。
+  底片按半开区间 [开启, 闭合) 交付：只交与选区有真实时间交集的帧（跨过选区起点也算），
+  紧贴边界而未重叠者留在原卷，每张底片附回原曝光开闭时刻；两台相机分别交付、同号帧不互相顶替。
   连续拖选时仅实时显示当前框结果。多线程基准需跨域隔离，请用 <code>python3 serve.py</code> 启动后访问 http://localhost:8000/。
 </footer>
+<script src="negatives.js"></script>
 <script src="query.js"></script>
 <script src="main.js"></script>
 </body>

@@ -1,5 +1,6 @@
 'use strict';
-/* global createEngine, mulberry32, lowerBound */
+/* global createEngine, mulberry32, lowerBound, createNegativeIndex, generateExposureLog,
+          negUpperBound, negLowerBound */
 
 // ---------- 配置 ----------
 const PLATEAU_DEF = [ // [温度 °C, 持续 s]，六段等温平台
@@ -13,6 +14,12 @@ const N_GAPS = 48;           // 注入的缺测时段数
 const OV_N = 4096;           // 全景 min/max 桶数
 const BENCH_Q = 100000, BENCH_WIN = 5, BENCH_LIMIT = 900, BENCH_WORKERS = 4;
 const Y_MIN = 16, Y_MAX = 46;
+
+// 底片卷：两台相机共 200 万份曝光记录，平均单帧 8 s，与温度曲线同时域
+const NEG_TOTAL = 2000000;
+const NEG_PER_CAM = NEG_TOTAL / 2;
+const NEG_MEAN = 8, NEG_JITTER = 0.55, NEG_SKEW = 0.37;
+const NEG_BENCH_QPS = 30, NEG_BENCH_SEC = 20, NEG_BENCH_WORKERS = 2, NEG_P95_LIMIT = 55;
 
 const SAB_OK = typeof SharedArrayBuffer !== 'undefined' &&
                typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated;
@@ -29,6 +36,8 @@ let ovMin = null, ovMax = null, ovDt = 0;
 let view = { t0: 0, t1: 1 };
 let sel = null;              // 当前框选 {a,b}，只保留当前框
 let workers = null;
+let negCams = [], negIndex = null, negTotal = 0; // 底片卷与索引
+let lastNeg = null;          // 当前框的领取结果（含打包数据）
 
 const $ = id => document.getElementById(id);
 const cv = $('cv'), ctx = cv.getContext('2d');
@@ -119,6 +128,17 @@ function generateData() {
     plateaus, pieces, gapThresh: GAP_THRESH
   });
   buildOverview();
+}
+
+// ---------- 底片卷生成 ----------
+function generateNegatives() {
+  negCams = generateExposureLog({
+    ids: ['CAM-A', 'CAM-B'], perCamera: NEG_PER_CAM,
+    meanDuration: NEG_MEAN, jitter: NEG_JITTER, start: 0, clockSkew: NEG_SKEW,
+    seed: 20261208
+  });
+  negIndex = createNegativeIndex(negCams);
+  negTotal = negCams.reduce((s, c) => s + c.open.length, 0);
 }
 
 function buildPrefix() {
@@ -223,6 +243,58 @@ function draw() {
     ctx.fillStyle = '#dbeafe';
     ctx.fillText((sel.b - sel.a).toFixed(3) + ' s', Math.min(cssW - 70, x0 + 4), 26);
   }
+
+  drawNegativeBars();
+}
+
+/* 底片覆盖条：画布底部两条（CAM-A 上、CAM-B 下），亮色 = 本次交付，虚线 = 贴边留卷。 */
+function drawNegativeBars() {
+  if (!negIndex) return;
+  const BAR_H = 9, GAP = 3, BOTTOM = cssH - 16;
+  const bands = [
+    { y: BOTTOM - BAR_H * 2 - GAP, color: '#d2a8ff', cam: 'CAM-A' },
+    { y: BOTTOM - BAR_H, color: '#79c0ff', cam: 'CAM-B' }
+  ];
+  for (const band of bands) {
+    const cam = negCams.find(c => c.id === band.cam);
+    if (!cam) continue;
+    // close > view.t0 且 open < view.t1；帧长有抖动，必须用二分而不是平均帧长估算
+    const k0 = negUpperBound(cam.close, view.t0);
+    const k1 = negLowerBound(cam.open, view.t1);
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = band.color;
+    for (let k = k0; k < k1; k++) {
+      const xa = Math.max(0, tToX(cam.open[k]));
+      const xb = Math.min(cssW, tToX(cam.close[k]));
+      if (xb - xa >= 0.6) ctx.fillRect(xa, band.y, xb - xa - 0.4, BAR_H);
+    }
+    ctx.globalAlpha = 1;
+
+    if (lastNeg) {
+      for (const g of lastNeg.groups) {
+        if (g.id !== band.cam) continue;
+        ctx.fillStyle = '#f0f6fc';
+        for (let j = 0; j < g.count; j++) {
+          const o = g.data[j * 3], c = g.data[j * 3 + 1];
+          const xa = Math.max(0, tToX(o)), xb = Math.min(cssW, tToX(c));
+          ctx.fillRect(xa, band.y, Math.max(1, xb - xa), BAR_H);
+        }
+      }
+      // 贴边留卷帧：在选区边界处画短虚线标记
+      ctx.setLineDash([2, 2]);
+      for (const k of lastNeg.kept) {
+        if (k.camera !== band.cam) continue;
+        const x = Math.max(0, Math.min(cssW, tToX(k.side === 'start' ? k.close : k.open)));
+        ctx.strokeStyle = band.color;
+        ctx.beginPath(); ctx.moveTo(x, band.y - 2); ctx.lineTo(x, band.y + BAR_H + 2); ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+  }
+  ctx.fillStyle = '#8b949e';
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.fillText('底片 CAM-A', 4, BOTTOM - BAR_H * 2 - GAP - 3);
+  ctx.fillText('底片 CAM-B', 4, BOTTOM - 3);
 }
 
 function clampView() {
@@ -286,6 +358,82 @@ function renderLegend() {
   $('legend').innerHTML = h;
 }
 
+// ---------- 底片调取 ----------
+function updateNegatives() {
+  const el = $('negSummary');
+  if (!negIndex || !sel || sel.b - sel.a <= 0) {
+    lastNeg = null;
+    el.innerHTML = '<span class="dim">框选温升时段后自动检索；红色底片条为本次交付，虚线为贴边留卷。</span>';
+    return;
+  }
+  const t0 = performance.now();
+  const packed = negIndex.queryPacked(sel.a, sel.b);
+  const kept = negIndex.borders(sel.a, sel.b);
+  const us = (performance.now() - t0) * 1000;
+  let count = 0;
+  for (const g of packed.groups) count += g.count;
+  lastNeg = {
+    a: sel.a, b: sel.b, groups: packed.groups,
+    kept, count, us
+  };
+  let h = '';
+  h += row('领取区间', '[' + fmtT(sel.a) + ', ' + fmtT(sel.b) + '] s');
+  h += row('交付底片', count + ' 张（两台相机各计）');
+  for (const g of packed.groups) {
+    h += row('　' + g.id, g.count + ' 张');
+  }
+  h += row('贴边留卷', kept.length + ' 张');
+  h += row('检索耗时', us.toFixed(1) + ' µs');
+  h += '<div class="sub"><button id="btnOpenSheet">打开领取页</button></div>';
+  el.innerHTML = h;
+  $('btnOpenSheet').onclick = openSheet;
+}
+
+function negCard(camId, j, g) {
+  const o = g.data[j * 3], c = g.data[j * 3 + 1], ov = g.data[j * 3 + 2];
+  const frame = g.firstFrame + j;
+  let h = '<div class="negCard">';
+  h += '<span class="fn">' + camId + ' #' + frame + '</span>';
+  h += '<span><span class="k">开启</span><span class="v">' + o.toFixed(3) + ' s</span></span>';
+  h += '<span><span class="k">闭合</span><span class="v">' + c.toFixed(3) + ' s</span></span>';
+  h += '<span class="ov">∩ ' + ov.toFixed(3) + ' s</span>';
+  h += '</div>';
+  return h;
+}
+
+/* 交付的每张底片都列出，便于逐张回看开闭时刻；用双列网格压缩高度。 */
+function openSheet() {
+  if (!lastNeg) return;
+  $('sheetSel').textContent = '选区 [' + fmtT(lastNeg.a) + ', ' + fmtT(lastNeg.b) + '] s · ' +
+                              lastNeg.count + ' 张交付 · ' + lastNeg.kept.length + ' 张贴边留卷';
+  let h = '<div class="meta">每张底片附回原曝光开闭时刻（半开区间 [开启, 闭合)）；' +
+          '两台相机分别出片，同号帧各自独立。</div>';
+  for (const g of lastNeg.groups) {
+    h += '<div class="camBlock"><div class="camTitle">' + g.id + ' — 交付 ' + g.count + ' 张</div>';
+    if (g.count === 0) {
+      h += '<div class="dim">（无与选区重叠的曝光）</div>';
+    } else {
+      h += '<div class="negGrid">';
+      for (let j = 0; j < g.count; j++) h += negCard(g.id, j, g);
+      h += '</div>';
+    }
+    const keptHere = lastNeg.kept.filter(k => k.camera === g.id);
+    if (keptHere.length) {
+      h += '<div class="kept"><span class="fn">留在原卷</span>';
+      for (const k of keptHere) {
+        h += ' · #' + k.frame + ' [' + k.open.toFixed(3) + ', ' + k.close.toFixed(3) + ')' +
+             (k.side === 'start' ? '（闭合于选区起点）' : '（开启于选区终点）');
+      }
+      h += '</div>';
+    }
+    h += '</div>';
+  }
+  $('sheetBody').innerHTML = h;
+  $('sheetMask').hidden = false;
+}
+
+function closeSheet() { $('sheetMask').hidden = true; }
+
 // ---------- 交互 ----------
 let drag = null;
 cv.addEventListener('contextmenu', e => e.preventDefault());
@@ -297,7 +445,7 @@ cv.addEventListener('pointerdown', e => {
     const t = xToT(e.offsetX);
     drag = { mode: 'sel', a: t, b: t };
     sel = null;
-    draw(); updateStats();
+    draw(); updateStats(); updateNegatives();
   }
 });
 cv.addEventListener('pointermove', e => {
@@ -309,13 +457,13 @@ cv.addEventListener('pointermove', e => {
   } else {
     drag.b = xToT(e.offsetX);
     sel = { a: Math.min(drag.a, drag.b), b: Math.max(drag.a, drag.b) };
-    draw(); updateStats(); // 连续拖选：只刷新当前框结果
+    draw(); updateStats(); updateNegatives(); // 连续拖选：只刷新当前框结果
   }
 });
 cv.addEventListener('pointerup', () => {
   if (drag && drag.mode === 'sel' && sel && sel.b - sel.a < 1e-9) sel = null;
   drag = null;
-  draw(); updateStats();
+  draw(); updateStats(); updateNegatives();
 });
 cv.addEventListener('dblclick', resetView);
 cv.addEventListener('wheel', e => {
@@ -477,6 +625,162 @@ async function runBenchmark() {
   }
 }
 
+// ---------- 底片交付自检 ----------
+function negCheck() {
+  if (!negIndex) return;
+  const key = f => f.camera + '#' + f.frame + '@' + f.open.toFixed(4) + '-' + f.close.toFixed(4);
+  const brute = (a, b) => {
+    const out = [];
+    for (const c of negCams) {
+      for (let k = 0; k < c.open.length; k++) {
+        if (c.open[k] < b && c.close[k] > a) out.push({ camera: c.id, frame: c.firstFrame + k,
+          open: c.open[k], close: c.close[k] });
+      }
+    }
+    return out;
+  };
+  // 小卷边界用例
+  const small = createNegativeIndex([{
+    id: 'CAM-A', firstFrame: 1,
+    open: Float64Array.of(0, 1, 2, 3), close: Float64Array.of(1, 2, 3, 4)
+  }]);
+  const ids = r => r.frames.map(f => f.frame).join(',');
+  const cases = [
+    ['[0.5,1.5] 交帧 1,2', ids(small.query(0.5, 1.5)) === '1,2'],
+    ['[1.7,3.1] 跨起点交帧 2,3,4', ids(small.query(1.7, 3.1)) === '2,3,4'],
+    ['[1.0,3.0] 贴边帧 1、4 留卷', ids(small.query(1.0, 3.0)) === '2,3'],
+    ['贴边清单 = 1(起点) + 4(终点)', small.borders(1.0, 3.0).map(f => f.frame + f.side[0]).join(',') === '1s,4e']
+  ];
+  // 双相机同号帧不顶替
+  const dual = createNegativeIndex([
+    { id: 'CAM-A', firstFrame: 1, open: Float64Array.of(0, 2), close: Float64Array.of(2, 4) },
+    { id: 'CAM-B', firstFrame: 1, open: Float64Array.of(0.5, 2.5), close: Float64Array.of(2.5, 4.5) }
+  ]);
+  cases.push(['同号帧 A#2、B#2 各自交付',
+    dual.query(2.55, 2.65).frames.map(f => f.camera + '#' + f.frame).sort().join(',') === 'CAM-A#2,CAM-B#2']);
+  // 200 万条卷上随机窗口与暴力法一致
+  const rnd = mulberry32(77);
+  let mismatch = 0;
+  for (let k = 0; k < 12; k++) {
+    const w = 0.5 + rnd() * 30, a = rnd() * (negTotal - w), b = a + w;
+    const got = negIndex.query(a, b).frames.map(key).sort().join('|');
+    const want = brute(a, b).map(key).sort().join('|');
+    if (got !== want) mismatch++;
+  }
+  cases.push(['200 万条卷 12 个随机窗口与暴力法一致', mismatch === 0]);
+  let allOk = true;
+  logLine('底片交付自检（两台相机，共 ' + negTotal.toLocaleString() + ' 份曝光）：');
+  for (const [name, ok] of cases) {
+    if (!ok) allOk = false;
+    logLine('  ' + (ok ? '通过' : '失败') + ' — ' + name, ok ? 'ok' : 'bad');
+  }
+  logLine('  自检结果：' + (allOk ? '全部通过' : '存在失败项'), allOk ? 'ok' : 'bad');
+}
+
+// ---------- 页内基准：30 次/秒 × 2 线程，端到端 P95 ----------
+async function runNegBenchmark() {
+  if (!negIndex) return;
+  const btn = $('btnNegBench');
+  btn.disabled = true;
+  try {
+    if (!SAB_OK) {
+      logLine('底片检索基准需要跨域隔离（SharedArrayBuffer 共享 200 万份曝光）；' +
+              '请用 python3 serve.py 启动后重试。', 'bad');
+      return;
+    }
+    logLine('底片检索基准：' + NEG_BENCH_QPS + ' 次/秒 × ' + NEG_BENCH_SEC + ' s / ' +
+            NEG_BENCH_WORKERS + ' 线程（二核目标），端到端 P95 限 ' + NEG_P95_LIMIT + ' ms。');
+
+    const cams = negCams.map(c => {
+      const open = new Float64Array(new SharedArrayBuffer(c.open.length * 8));
+      const close = new Float64Array(new SharedArrayBuffer(c.close.length * 8));
+      open.set(c.open); close.set(c.close);
+      return { id: c.id, open, close };
+    });
+
+    const workers = [];
+    let readyCount = 0;
+    await new Promise(res => {
+      for (let i = 0; i < NEG_BENCH_WORKERS; i++) {
+        const w = new Worker('negworker.js');
+        const onReady = e => {
+          if (e.data.type !== 'ready') return;
+          w.removeEventListener('message', onReady);
+          if (++readyCount === NEG_BENCH_WORKERS) res();
+        };
+        w.addEventListener('message', onReady);
+        w.postMessage({
+          type: 'bind', ids: cams.map(c => c.id),
+          open: cams.map(c => c.open.buffer), close: cams.map(c => c.close.buffer)
+        });
+        workers.push(w);
+      }
+    });
+
+    const totalReq = NEG_BENCH_QPS * NEG_BENCH_SEC;
+    const rnd = mulberry32(9090);
+    const reqs = [];
+    for (let k = 0; k < totalReq; k++) {
+      const w = 2 + rnd() * 28, a = rnd() * (negTotal - w);
+      reqs.push([a, a + w]);
+    }
+
+    await new Promise(res => {
+      const pending = new Map(), lat = [];
+      let issued = 0, inFlight = 0, warm = false;
+      const finish = () => {
+        workers.forEach(w => w.terminate());
+        const s = lat.slice().sort((x, y) => x - y);
+        const q = p => s.length ? s[Math.min(s.length - 1, Math.ceil(p * s.length) - 1)] : NaN;
+        const ok = s.length > 0 && q(0.95) <= NEG_P95_LIMIT;
+        logLine('  完成 ' + s.length + '/' + totalReq + ' 次，' +
+                (s.length === 0 ? '无有效样本 — 未通过' :
+                 'P50 ' + q(0.50).toFixed(1) +
+                 ' / P95 ' + q(0.95).toFixed(1) + ' / P99 ' + q(0.99).toFixed(1) +
+                 ' / max ' + s[s.length - 1].toFixed(1) + ' ms — ' +
+                 (ok ? '通过（P95 ≤ ' + NEG_P95_LIMIT + ' ms）' : '超限')), ok ? 'ok' : 'bad');
+        res();
+      };
+      const fire = () => {
+        if (issued >= totalReq || inFlight >= NEG_BENCH_WORKERS * 3) return;
+        const [a, b] = reqs[issued];
+        const id = issued++;
+        inFlight++;
+        pending.set(id, performance.now());
+        workers[id % NEG_BENCH_WORKERS].postMessage({ type: 'query', id, a, b });
+      };
+      for (const w of workers) {
+        w.addEventListener('message', e => {
+          if (e.data.type !== 'done') return;
+          const t = pending.get(e.data.id);
+          if (t != null) {
+            if (warm) lat.push(performance.now() - t);
+            pending.delete(e.data.id);
+          }
+          inFlight--;
+        });
+      }
+      const t0 = performance.now();
+      setTimeout(() => { warm = true; }, 300);
+      const timer = setInterval(() => {
+        const due = Math.min(totalReq, Math.floor((performance.now() - t0) / 1000 * NEG_BENCH_QPS) + 1);
+        while (issued < due) fire();
+      }, 4);
+      setTimeout(() => {
+        clearInterval(timer);
+        const deadline = performance.now() + 600;
+        const wait = () => {
+          if (pending.size === 0 || performance.now() > deadline) finish();
+          else setTimeout(wait, 5);
+        };
+        wait();
+      }, NEG_BENCH_SEC * 1000 + 50);
+    });
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ---------- 启动 ----------
 function statusText() {
   return '样本 ' + n.toLocaleString() + ' 条 · 全程 ' + total.toFixed(0) + ' s · 缺测 ' + ngap +
@@ -484,25 +788,37 @@ function statusText() {
 }
 
 async function init() {
-  setStatus('正在生成 12,000,000 条不等距样本…');
+  setStatus('正在生成数据与底片卷…');
   await tick();
   const t0 = performance.now();
   generateData();
   const genMs = performance.now() - t0;
+  const t1 = performance.now();
+  generateNegatives();
+  const negMs = performance.now() - t1;
   renderLegend();
   view = { t0: 0, t1: total };
   resize();
-  setStatus(statusText() + ' · 生成+索引 ' + genMs.toFixed(0) + ' ms');
+  setStatus(statusText() + ' · 生成+索引 ' + (genMs + negMs).toFixed(0) + ' ms');
   logLine('数据就绪：' + n.toLocaleString() + ' 条不等距样本，六段等温平台（含 ' + (PLATEAU_DEF.length - 1) +
           ' 段 ' + RAMP_LEN + ' s 过渡斜坡），注入缺测 ' + ngap + ' 段；生成+前缀索引 ' + genMs.toFixed(0) + ' ms。');
+  logLine('底片卷就绪：' + negTotal.toLocaleString() + ' 份曝光（CAM-A / CAM-B 各 ' +
+          NEG_PER_CAM.toLocaleString() + ' 帧，平均 ' + NEG_MEAN + ' s / 帧）；生成+索引 ' +
+          negMs.toFixed(0) + ' ms。');
   logLine('操作：左键拖选（连续拖选仅显示当前框）· 滚轮缩放 · 右键/Shift 平移 · 双击复位。');
 
   $('btnReset').onclick = resetView;
   $('btnInsert').onclick = insertTest;
   $('btnAcc').onclick = accuracyTest;
+  $('btnNegCheck').onclick = negCheck;
+  $('btnNegBench').onclick = runNegBenchmark;
   $('btnBench').onclick = runBenchmark;
+  $('btnSheetClose').onclick = closeSheet;
+  $('sheetMask').onclick = e => { if (e.target === $('sheetMask')) closeSheet(); };
   window.addEventListener('resize', resize);
+  window.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
   updateStats();
+  updateNegatives();
 }
 
 init();
